@@ -3,6 +3,7 @@ const canvas = document.querySelector('#scene');
 const statusBox = document.querySelector('#status');
 const T = window.THREE;
 const spots = {
+  bath: [3.08, 3.36, 4.49, 2.35],
   finishes: [-1.08, 1.62, .30, -.03],
   coast: [-3.80, 2.29, -5.70, 2.69],
   clerestory: [-1.58, .68, -1.58, -1.12],
@@ -17,7 +18,7 @@ const eyeHeight = 1.51;
 function selectSpot(name) {
   const [x,z,tx,tz] = spots[name];
   camera.position.set(x,eyeHeight - (z>1.2?.15:0),z);
-  yaw = Math.atan2(x-tx,z-tz); pitch = name==='finishes'?-.30:name==='coast'?-.32:name==='clerestory'?.035:name==='deck'?-.095:-.152;
+  yaw = Math.atan2(x-tx,z-tz); pitch = name==='bath'?-.49:name==='finishes'?-.30:name==='coast'?-.32:name==='clerestory'?.035:name==='deck'?-.095:-.152;
   document.querySelectorAll('[data-spot]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.spot===name)));
 }
 function clearSelection(){document.querySelector('[data-spot][aria-pressed=true]')?.setAttribute('aria-pressed','false');}
@@ -64,11 +65,51 @@ function inputs(){
   });
   document.querySelectorAll('[data-spot]').forEach(b=>b.onclick=()=>selectSpot(b.dataset.spot));
 }
+// Clear bath water transmits the actual bowl; the animated slopes bend the view
+// of the porcelain and soften the reflected sky as the observer moves.
+function bathWater(environment){
+  const water=new T.MeshPhysicalMaterial({
+    color:0xffffff, roughness:.065, metalness:0, transmission:1,
+    ior:1.333, thickness:.33, attenuationColor:0x96d5cb,
+    attenuationDistance:.7, envMap:environment, envMapIntensity:.85
+  });
+  water.uniforms={mirror:{value:null},viewport:{value:new T.Vector2(1,1)}};
+  water.onBeforeCompile=shader=>{
+    shader.uniforms.bathReflection=water.uniforms.mirror;
+    shader.uniforms.bathViewport=water.uniforms.viewport;
+    shader.uniforms.bathEdge=water.userData.edge;
+    shader.uniforms.bathTime=seaTime;
+    shader.vertexShader='varying vec2 bathXZ;\n'+shader.vertexShader.replace('#include <begin_vertex>',
+      '#include <begin_vertex>\nbathXZ=position.xz;');
+    shader.fragmentShader='uniform sampler2D bathEdge; uniform sampler2D bathReflection; uniform vec2 bathViewport; uniform float bathTime; varying vec2 bathXZ;\n'+shader.fragmentShader.replace(
+      '#include <normal_fragment_maps>',`#include <normal_fragment_maps>
+        vec2 p=bathXZ-vec2(4.52,2.48);
+        vec2 slope=vec2(.024,.008)*cos(dot(p,vec2(14.,4.4))-bathTime*1.34)
+                  +vec2(-.009,.021)*cos(dot(p,vec2(-7.,16.3))+bathTime*1.12)
+                  +vec2(.007,.006)*cos(dot(p,vec2(26.,22.))-bathTime*1.71);
+        normal=normalize(normal+mat3(viewMatrix)*vec3(-slope.x,0.,-slope.y));`);
+    shader.fragmentShader=shader.fragmentShader.replace('#include <output_fragment>',`
+      vec2 screen=gl_FragCoord.xy/bathViewport;
+      vec3 reflected=texture2D(bathReflection,clamp(vec2(1.-screen.x,screen.y)+slope*.35,.002,.998)).rgb;
+      float incidence=clamp(dot(normal,normalize(vViewPosition)),0.,1.);
+      float reflection=.08+.83*pow(1.-incidence,3.);
+      float edge=1.-texture2D(bathEdge,(bathXZ-vec2(3.72,1.76))/vec2(1.60,1.44)).r;
+      float ripple=sin(dot(p,vec2(15.,5.))+1.2*sin(p.y*12.-bathTime*.64)-bathTime*.95);
+      float crossing=sin(dot(p,vec2(-8.,18.))+.87*sin(p.x*11.+bathTime*.52));
+      float glints=pow(max(0.,.5*(ripple+crossing)),5.);
+      vec3 through=outgoingLight*vec3(.77,.945,.955)+vec3(.012,.026,.025);
+      through+=vec3(.066,.075,.067)*glints;
+      outgoingLight=mix(through,reflected,max(reflection,.13))*(1.-.35*edge);
+      outgoingLight+=vec3(.19,.22,.21)*smoothstep(.08,.38,edge);
+      #include <output_fragment>`);
+  };
+  return water;
+}
 function material(row, textures, env){
   const glass=row.name==='Clear glazing';
-  if(glass || row.name.includes('ガラス天板') || row.name.includes('バスタブ_湯')){
-    const water=row.name.includes('湯');
-    return new T.MeshPhysicalMaterial({color:water?0xbfe1dc:0xf5fbff,metalness:0,roughness:water?.09:.035,transparent:true,opacity:water?.55:glass?.12:.30,depthWrite:false,side:T.FrontSide,envMap:env,envMapIntensity:glass?.9:.75});
+  if(row.name==='バスタブ_湯')return bathWater(env);
+  if(glass || row.name.includes('ガラス天板')){
+    return new T.MeshPhysicalMaterial({color:0xf5fbff,metalness:0,roughness:.035,transparent:true,opacity:glass?.12:.30,depthWrite:false,side:T.FrontSide,envMap:env,envMapIntensity:glass?.9:.75});
   }
   const m=new T.MeshStandardMaterial({color:row.color,roughness:Math.max(.22,row.rough),metalness:Math.min(.75,row.metal),side:T.DoubleSide});
   if(row.map)m.map=textures[row.map.index];
@@ -610,6 +651,9 @@ async function load(){
   const fill=new T.DirectionalLight(0xc1eaff,.31);fill.position.set(2,2,5);scene.add(fill);
   for(const piece of scene.children.slice())if(piece.name.includes('クッション'))tailorCushions(piece,finishes);
   scene.traverse(o=>{if(o.isMesh)realFinishes(o,finishes);});
+  const bathEdge=await loader.loadAsync('kitchen-study/bath-edge.png');
+  bathEdge.flipY=false;
+  scene.getObjectByName('バスタブ_湯').material.userData.edge={value:bathEdge};
   await installSurfaceLight(loader);
   sun.shadow.camera.updateProjectionMatrix();
   // Capture the actual room once for metal reflections; no per-frame cube rendering.
@@ -621,8 +665,9 @@ async function load(){
   pmrem.dispose();probeTarget.dispose();
   const facadeMirror=installPlanarMirror(scene.getObjectByName("Clear glazing"),'z',1.156);
   const tableMirror=installPlanarMirror(scene.getObjectByName("テーブル_ガラス天板"),'y',.45);
-  updateMirror=()=>{facadeMirror();tableMirror();};
-  renderer.shadowMap.needsUpdate=true;selectSpot(({'#small-window':'clerestory','#deck-coast':'coast'})[location.hash] || (location.hash==='#finishes'?'finishes':'kitchen'));resize();inputs();window.addEventListener('resize',resize);
+  const bathMirror=installPlanarMirror(scene.getObjectByName('バスタブ_湯'),'y',.35);
+  updateMirror=()=>{facadeMirror();tableMirror();bathMirror();};
+  renderer.shadowMap.needsUpdate=true;selectSpot(({'#bath':'bath','#small-window':'clerestory','#deck-coast':'coast'})[location.hash] || (location.hash==='#finishes'?'finishes':'kitchen'));resize();inputs();window.addEventListener('resize',resize);
   statusBox.hidden=true;ready=true;last=performance.now();requestAnimationFrame(frame);
 }
 load().catch(e=>{console.error(e);statusBox.innerHTML='3D内覧を読み込めませんでした。<br><a href="../room.html#equipment">客室の写真を見る</a>';});
